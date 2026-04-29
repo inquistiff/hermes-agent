@@ -1,0 +1,118 @@
+# Telegram Tool Call Suppression Configuration
+# This file documents the exact configuration changes needed to suppress tool calls
+
+# ============================================================================
+# OPTION 1: Master Configuration (Recommended)
+# File: ~/.hermes/config.yaml
+# ============================================================================
+# Add or modify these sections in your main config file:
+
+gateway:
+  platforms:
+    telegram:
+      # Master switch - set to false to suppress tool call blocks
+      show_tool_calls: false
+      
+      # Other Telegram configuration continues below...
+      # bot_token: "YOUR_TOKEN"
+      # etc.
+
+# ============================================================================
+# OPTION 2: Global Gateway Default
+# File: ~/.hermes/config.yaml
+# ============================================================================
+# Alternative: Set globally for all platforms
+
+gateway:
+  show_tool_calls: false      # Applies to all platforms unless overridden
+  
+  platforms:
+    telegram:
+      # Can override per-platform if needed
+      show_tool_calls: false   # or true to debug
+
+    discord:
+      show_tool_calls: true    # Show on Discord but not Telegram
+
+# ============================================================================
+# OPTION 3: Environment Variable Override
+# File: .env or shell environment
+# ============================================================================
+
+TELEGRAM_SHOW_TOOL_CALLS=false
+GATEWAY_SHOW_TOOL_CALLS=false
+
+# ============================================================================
+# CODE IMPLEMENTATION CHANGES REQUIRED
+# File: /home/openclawops/.hermes/hermes-agent/gateway/run.py
+# ============================================================================
+
+# Already implemented (DONE):
+# - Function _filter_tool_calls_from_response() at lines 290-333
+
+# STILL NEEDED - Three integration points:
+
+# 1. In agent chat processing loop (~line 6400-6500):
+#    Current: response_text = await agent.chat(message)
+#    Change to:
+#    ----
+#    response_text = await agent.chat(message)
+#    
+#    # Get show_tool_calls setting
+#    show_tool_calls = os.getenv('TELEGRAM_SHOW_TOOL_CALLS', 'false').lower() == 'true'
+#    if not show_tool_calls:
+#        # Check platform-specific override from config
+#        platform_config = _get_gateway_platform_config(platform_name)
+#        show_tool_calls = platform_config.get('show_tool_calls', False)
+#    
+#    # Filter response before sending
+#    response_text = _filter_tool_calls_from_response(response_text, show_tool_calls)
+#    ----
+
+# 2. In platform.send_message() call (~line 6700-6800):
+#    Apply same filter before sending
+
+# 3. In streaming responses (~line 6600-6700):
+#    Apply filter to each chunk before sending
+
+# ============================================================================
+# VERIFICATION CHECKLIST
+# ============================================================================
+
+# After implementing the above changes:
+
+# 1. [ ] Function _filter_tool_calls_from_response exists in gateway/run.py
+# 2. [ ] Config file has gateway.platforms.telegram.show_tool_calls: false
+# 3. [ ] Filter is called after agent.chat() receives response
+# 4. [ ] Filter is called before platform.send_message()
+# 5. [ ] For streaming: filter called on each chunk
+# 6. [ ] Environment variable TELEGRAM_SHOW_TOOL_CALLS overrides config
+# 7. [ ] Logging added to verify filter execution
+# 8. [ ] Test: Send message triggering tool call
+# 9. [ ] Verify: No [Tool calls:...] appears in Telegram
+# 10. [ ] Verify: Tool actually executed (check agent logs)
+
+# ============================================================================
+# FILTER PATTERNS THAT WILL BE SUPPRESSED
+# ============================================================================
+
+# Pattern 1: Tool call blocks
+# "[Tool calls:\n  function_name(...)\n]"
+# 
+# Pattern 2: JSON function_calls
+# "\"function_calls\": [...]"
+#
+# Pattern 3: Extra newlines from removal
+# (cleaned up automatically)
+
+# ============================================================================
+# DEFAULT BEHAVIOR
+# ============================================================================
+
+# If show_tool_calls is not set anywhere:
+# - Defaults to FALSE (tool calls suppressed)
+# - This is the safe default for user-facing interfaces
+
+# To enable tool calls for debugging:
+# 1. Set show_tool_calls: true in config, OR
+# 2. Set TELEGRAM_SHOW_TOOL_CALLS=true in environment

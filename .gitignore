@@ -70,3 +70,9 @@ mini-swe-agent/
 result
 website/static/api/skills-index.json
 models-dev-upstream/
+
+# Local-state files (Finnick — not for git)
+hermes.db
+state.db
+*.bak-pre-*
+tests/.isolation_baseline
