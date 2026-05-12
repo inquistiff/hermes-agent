@@ -2819,6 +2819,24 @@ class AIAgent:
             # Third-party Anthropic-compatible gateway.
             return True, True
 
+        # Lever 3 (2026-04-30, claude-cowork-levers-batch):
+        # LiteLLM proxy in OpenAI-wire (chat_completions) mode for Claude.
+        # LiteLLM honours Anthropic-style cache_control breakpoints on the
+        # request body and forwards to upstream Anthropic, recovering the
+        # 0.1× read pricing for cron + gateway traffic that flows through
+        # the local LiteLLM proxy at :4000. Without this branch, all
+        # LiteLLM-proxied Claude calls re-bill the full prompt every turn.
+        # Verified: provider rules in litellm-config.yaml model_list confirm
+        # claude-* aliases with cache_ttl="5min / 1hr selectable" support.
+        is_litellm_proxy = (
+            base_url_host_matches(eff_base_url, "127.0.0.1")
+            or base_url_host_matches(eff_base_url, "localhost")
+        ) and ":4000" in (eff_base_url or "")
+        if is_litellm_proxy and is_claude and not is_anthropic_wire:
+            # OpenAI-wire layout (markers on inner content blocks); LiteLLM
+            # extracts cache_control fields and forwards to Anthropic.
+            return True, False
+
         # MiniMax on its Anthropic-compatible endpoint serves its own
         # model family (MiniMax-M2.7, M2.5, M2.1, M2) with documented
         # cache_control support (0.1× read pricing, 5-minute TTL).  The
@@ -8123,6 +8141,78 @@ class AIAgent:
                     content[-1]["cache_control"] = {"type": "ephemeral"}
                 break
 
+    def _inject_request_metadata(self, kwargs: dict) -> dict:
+        """Wave-B (2026-04-30, claude-cowork-cron-meta):
+        Merge self.request_overrides["metadata"] (e.g. {"cron_id":..., "cron_name":...}) into
+        the outgoing request kwargs so LiteLLM SpendLogs can attribute the call. For
+        chat_completions / codex_responses, lands in `extra_body.metadata.spend_logs_metadata`
+        (LiteLLM convention, verified empirically 2026-04-30). For anthropic_messages, lands
+        in top-level `metadata` (Anthropic-native, also captured by LiteLLM proxy).
+        Idempotent: existing metadata is preserved/merged, never clobbered.
+        """
+        meta = (self.request_overrides or {}).get("metadata") or {}
+        if not meta or not isinstance(meta, dict):
+            return kwargs
+        if self.api_mode == "anthropic_messages":
+            existing = kwargs.get("metadata") if isinstance(kwargs, dict) else None
+            if isinstance(existing, dict):
+                kwargs["metadata"] = {**existing, **meta}
+            else:
+                kwargs["metadata"] = dict(meta)
+            return kwargs
+        # chat_completions / codex_responses / bedrock_converse all accept extra_body merge
+        if not isinstance(kwargs, dict):
+            return kwargs
+        eb = kwargs.get("extra_body")
+        if eb is None:
+            eb = {}
+            kwargs["extra_body"] = eb
+        if not isinstance(eb, dict):
+            return kwargs
+        existing_meta = eb.get("metadata") or {}
+        if not isinstance(existing_meta, dict):
+            existing_meta = {}
+        slm = existing_meta.get("spend_logs_metadata") or {}
+        if not isinstance(slm, dict):
+            slm = {}
+        slm = {**slm, **meta}
+        existing_meta["spend_logs_metadata"] = slm
+        eb["metadata"] = existing_meta
+        # WAVE_B_V2_LITELLM_METADATA (2026-05-02 Path A) — also write spend_logs_metadata
+        # under extra_body.litellm_metadata.spend_logs_metadata. LiteLLM v1.82.x prefers
+        # litellm_metadata over metadata at log-time (core_helpers.py:172) and
+        # add_missing_spend_metadata_to_litellm_metadata (core_helpers.py:139-152) only
+        # merges keys containing 'user_api_key' substring — spend_logs_metadata is
+        # silently dropped when both metadata and litellm_metadata exist. This addition
+        # ensures cron_id lands in LiteLLM_SpendLogs.metadata.spend_logs_metadata column.
+        # Empirically verified 2026-05-02 22:50 UTC. See:
+        # Hermes/litellm-1.82-spend-logs-metadata-decision-2026-05-02.md
+        try:
+            existing_lm = eb.get("litellm_metadata") or {}
+            if not isinstance(existing_lm, dict):
+                existing_lm = {}
+            existing_lm_slm = existing_lm.get("spend_logs_metadata") or {}
+            if not isinstance(existing_lm_slm, dict):
+                existing_lm_slm = {}
+            existing_lm_slm = {**existing_lm_slm, **meta}
+            existing_lm["spend_logs_metadata"] = existing_lm_slm
+            eb["litellm_metadata"] = existing_lm
+        except Exception:
+            pass  # never break the call
+        # METADATA_MIRROR_V1 (2026-05-02 Fix #2980 Gate-1) — mirror cron_id +
+        # task_type at top-level kwargs["metadata"] so the conductor (which
+        # reads body.metadata.cron_id directly, matching SDK convention) sees
+        # them. spend_logs_metadata stays for LiteLLM SpendLogs back-compat.
+        # Mirror only the conductor-relevant keys; not full meta dump.
+        _conductor_keys = ("cron_id", "cron_name", "task_type", "task_id", "task_parent_id")
+        _top_meta = kwargs.get("metadata") if isinstance(kwargs.get("metadata"), dict) else {}
+        for k in _conductor_keys:
+            if k in meta and meta[k]:
+                _top_meta[k] = meta[k]
+        if _top_meta:
+            kwargs["metadata"] = _top_meta
+        return kwargs
+
     def _build_api_kwargs(self, api_messages: list) -> dict:
         """Build the keyword arguments dict for the active API mode."""
         if self.api_mode == "anthropic_messages":
@@ -8133,7 +8223,7 @@ class AIAgent:
             ephemeral_out = getattr(self, "_ephemeral_max_output_tokens", None)
             if ephemeral_out is not None:
                 self._ephemeral_max_output_tokens = None  # consume immediately
-            return _transport.build_kwargs(
+            _wb_kw = _transport.build_kwargs(
                 model=self.model,
                 messages=anthropic_messages,
                 tools=self.tools,
@@ -8145,6 +8235,7 @@ class AIAgent:
                 base_url=getattr(self, "_anthropic_base_url", None),
                 fast_mode=(self.request_overrides or {}).get("speed") == "fast",
             )
+            return self._inject_request_metadata(_wb_kw)
 
         # AWS Bedrock native Converse API — bypasses the OpenAI client entirely.
         # The adapter handles message/tool conversion and boto3 calls directly.
@@ -8176,7 +8267,7 @@ class AIAgent:
             )
             is_xai_responses = self.provider == "xai" or self._base_url_hostname == "api.x.ai"
             _msgs_for_codex = self._prepare_messages_for_non_vision_model(api_messages)
-            return _ct.build_kwargs(
+            _wb_kw = _ct.build_kwargs(
                 model=self.model,
                 messages=_msgs_for_codex,
                 tools=self.tools,
@@ -8189,6 +8280,7 @@ class AIAgent:
                 is_xai_responses=is_xai_responses,
                 github_reasoning_extra=self._github_models_reasoning_extra_body() if is_github_responses else None,
             )
+            return self._inject_request_metadata(_wb_kw)
 
         # ── chat_completions (default) ─────────────────────────────────────
         _ct = self._get_transport()
@@ -8262,7 +8354,7 @@ class AIAgent:
         # Strip image parts for non-vision models (no-op when vision-capable).
         _msgs_for_chat = self._prepare_messages_for_non_vision_model(api_messages)
 
-        return _ct.build_kwargs(
+        _wb_kw = _ct.build_kwargs(
             model=self.model,
             messages=_msgs_for_chat,
             tools=self.tools,
@@ -8296,6 +8388,7 @@ class AIAgent:
             anthropic_max_output=_ant_max,
             provider_name=self.provider,
         )
+        return self._inject_request_metadata(_wb_kw)
 
     def _supports_reasoning_extra_body(self) -> bool:
         """Return True when reasoning extra_body is safe to send for this route/model.
