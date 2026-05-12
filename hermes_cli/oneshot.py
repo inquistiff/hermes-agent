@@ -196,7 +196,14 @@ def run_oneshot(
         if not response.endswith("\n"):
             real_stdout.write("\n")
         real_stdout.flush()
-    return 0
+    # ONESHOT_HARD_EXIT_FIX_2026-05-12 (L3 v4.1): os._exit(0) bypasses Python
+    # interpreter shutdown which was raising SIGABRT (exit 134) at the C-level
+    # after our agent.close() teardown. The response is already flushed to
+    # stdout — anything Python wants to do after this point is a side-effect
+    # we do not care about for a oneshot CLI. Skips atexit, daemon thread join,
+    # and async loop cleanup that triggers the abort.
+    os._exit(0)
+    return 0  # unreachable but kept for static type checkers
 
 
 def _create_session_db_for_oneshot():
@@ -337,7 +344,22 @@ def _run_agent(
     agent.stream_delta_callback = None
     agent.tool_gen_callback = None
 
-    return agent.chat(prompt) or ""
+    # ONESHOT_MCP_CLEANUP_FIX_2026-05-12 (L3 v4.1): AIAgent.close() at
+    # run_agent.py:4649 kills "subprocess resources that would otherwise
+    # become orphans" — MCP servers, terminal sandbox, browser daemon, child
+    # agents, httpx client. Without explicit close(), those subprocesses stay
+    # alive after chat() returns. Main thread tries to exit, joins on the
+    # wait4'd MCP subprocess threads, hangs forever.
+    # Kernel evidence (2026-05-12 forensic): main thread futex_wait, worker
+    # threads in wait4 on pipes — pipes are MCP stdio. close() teardown
+    # fixes this by sending SIGTERM to the orphans.
+    try:
+        return agent.chat(prompt) or ""
+    finally:
+        try:
+            agent.close()
+        except Exception:
+            pass  # best-effort; don't let cleanup failure mask the return
 
 
 def _oneshot_clarify_callback(question: str, choices=None) -> str:
