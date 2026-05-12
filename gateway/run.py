@@ -1305,6 +1305,70 @@ class GatewayRunner:
         """
         from hermes_cli.models import resolve_fast_mode_overrides
 
+        # Phase 6 (2026-04-30, claude-cowork): GATEWAY_E20_TRAFFIC_PCT env-flagged ramp.
+        # Phase 6.1 (2026-04-30, claude-cowork-phase61-breaker): Circuit breaker.
+        # Probe E20 /health with a 200ms budget; cache result on Gateway instance
+        # for 10s. On probe-pass: route to E20 (existing). On probe-fail: optionally
+        # rewrite to HERMES_GATEWAY_FALLBACK_BASE_URL (default LiteLLM:4000) so
+        # cost capture survives the breaker trip; if env unset, leave session default.
+        # Rollback: set GATEWAY_E20_TRAFFIC_PCT=0 and restart hermes-gateway.service.
+        import random as _random_p6
+        _e20_pct = 0
+        try:
+            _e20_pct = int(os.environ.get("GATEWAY_E20_TRAFFIC_PCT", "0"))
+        except (TypeError, ValueError):
+            _e20_pct = 0
+        if _e20_pct > 0 and (_random_p6.random() * 100 < _e20_pct):
+            _e20_base = os.environ.get("HERMES_GATEWAY_E20_BASE_URL", "http://127.0.0.1:8020/v1")
+
+            # --- Phase 6.1 breaker probe (200ms) cached on Gateway instance for 10s ---
+            import time as _time_p61
+            import urllib.request as _urlreq_p61
+            import urllib.error as _urlerr_p61
+            from urllib.parse import urlparse as _urlparse_p61, urlunparse as _urlunparse_p61
+
+            _now_p61 = _time_p61.monotonic()
+            _cache_p61 = getattr(self, "_e20_breaker_cache", None)
+            if _cache_p61 is None or _cache_p61.get("expires_at", 0.0) < _now_p61:
+                _healthy_p61 = False
+                try:
+                    _parsed_p61 = _urlparse_p61(_e20_base)
+                    _probe_url_p61 = _urlunparse_p61((
+                        _parsed_p61.scheme, _parsed_p61.netloc, "/health", "", "", "",
+                    ))
+                    with _urlreq_p61.urlopen(_probe_url_p61, timeout=0.2) as _r_p61:
+                        _healthy_p61 = (_r_p61.status == 200)
+                except (_urlerr_p61.URLError, TimeoutError, OSError, Exception):
+                    _healthy_p61 = False
+                self._e20_breaker_cache = {
+                    "healthy": _healthy_p61,
+                    "expires_at": _now_p61 + 10.0,
+                }
+                _cache_p61 = self._e20_breaker_cache
+
+            if _cache_p61.get("healthy"):
+                runtime_kwargs = dict(runtime_kwargs)
+                runtime_kwargs["base_url"] = _e20_base
+                runtime_kwargs["api_mode"] = "chat_completions"
+                try:
+                    logger.info("[GATEWAY_E20] turn routed via E20 (pct=%d)", _e20_pct)
+                except Exception:
+                    pass
+            else:
+                # Breaker open — optionally redirect to LiteLLM fallback for cost capture.
+                _fallback_p61 = os.environ.get("HERMES_GATEWAY_FALLBACK_BASE_URL", "")
+                if _fallback_p61:
+                    runtime_kwargs = dict(runtime_kwargs)
+                    runtime_kwargs["base_url"] = _fallback_p61
+                    runtime_kwargs["api_mode"] = "chat_completions"
+                try:
+                    logger.warning(
+                        "[GATEWAY_E20] breaker OPEN — using %s",
+                        _fallback_p61 or "session-default base_url",
+                    )
+                except Exception:
+                    pass
+
         runtime = {
             "api_key": runtime_kwargs.get("api_key"),
             "base_url": runtime_kwargs.get("base_url"),
