@@ -564,6 +564,17 @@ def resolve_toolset(name: str, visited: Set[str] = None) -> List[str]:
     # Get toolset definition
     toolset = get_toolset(name)
     if not toolset:
+        # T-FINNICK-RESOLVE-WARN 2026-04-29 (Tracker #22): log unknown-toolset names.
+        # Closes the silent-failure mode where a typo or fictional toolset (e.g.,
+        # "http_request") in jobs.json silently resolves to [] for weeks. File
+        # upstream as a Nous Research patch when ready.
+        try:
+            import logging
+            logging.getLogger("hermes.toolsets").warning(
+                "resolve_toolset: unknown toolset name '%s' resolved to [] — "
+                "check jobs.json/config.yaml for typos or stale references", name)
+        except Exception:
+            pass
         return []
 
     # Collect direct tools
