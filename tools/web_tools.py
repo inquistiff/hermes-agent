@@ -1333,7 +1333,15 @@ async def web_extract_tool(
                     try:
                         logger.info("Scraping: %s", url)
                         # Run synchronous Firecrawl scrape in a thread with a
-                        # 60s timeout so a hung fetch doesn't block the session.
+                        # 45s timeout so a hung fetch doesn't block the session.
+                        # T-WEB-EXTRACT-TIGHTER-2026-05-08 (ROOT 5 P1a): was 60s.
+                        # Lowered after Research Scanner cron hit 302s/303s
+                        # inactivity timeout while batching 5-6 URLs serially
+                        # (60s × 5 = 300s, exactly the inactivity budget). At
+                        # 45s, 5 URLs leaves ~75s headroom for LLM processing
+                        # within the 300s inactivity guard. Per-page tail risk:
+                        # JS-heavy or rate-limited pages now fail at 45s
+                        # instead of 60s — agent gets the error and moves on.
                         try:
                             scrape_result = await asyncio.wait_for(
                                 asyncio.to_thread(
@@ -1341,13 +1349,13 @@ async def web_extract_tool(
                                     url=url,
                                     formats=formats,
                                 ),
-                                timeout=60,
+                                timeout=45,
                             )
                         except asyncio.TimeoutError:
                             logger.warning("Firecrawl scrape timed out for %s", url)
                             results.append({
                                 "url": url, "title": "", "content": "",
-                                "error": "Scrape timed out after 60s — page may be too large or unresponsive. Try browser_navigate instead.",
+                                "error": "Scrape timed out after 45s — page may be too large or unresponsive. Try browser_navigate instead.",
                             })
                             continue
 
