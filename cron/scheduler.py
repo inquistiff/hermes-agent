@@ -16,6 +16,8 @@ import logging
 import os
 import subprocess
 import sys
+import urllib.request
+import urllib.error
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -41,6 +43,79 @@ from hermes_time import now as _hermes_now
 logger = logging.getLogger(__name__)
 
 
+# B-B (#2968 — 2026-05-08): cost-estimate fetcher for LiteLLM metadata injection.
+# Pulls from mc_api /crons/llm/cost-estimate (which calls cost_estimator.get_cost_estimate
+# — the v2 historical-actual estimator). Best-effort: returns None on any error
+# so cron firing is never blocked by an estimator hiccup. Caches per cron_id
+# for 10 min to deduplicate within a tick loop.
+_COST_EST_CACHE: dict = {}  # cron_id → (estimate, fetched_at_unix)
+_COST_EST_TTL_SEC = 600  # 10 min
+
+
+def _fetch_cost_estimate(cron_id: str) -> Optional[float]:
+    """Best-effort: GET cost estimate from mc_api. Returns float or None."""
+    if not cron_id:
+        return None
+    import time as _time
+    now = _time.time()
+    cached = _COST_EST_CACHE.get(cron_id)
+    if cached and cached[1] > now - _COST_EST_TTL_SEC:
+        return cached[0]
+    try:
+        url = "http://127.0.0.1:7722/crons/llm/cost-estimate?cron_id=" + urllib.request.quote(str(cron_id))
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("ok"):
+            est = data.get("result", {}).get("estimate")
+            if est is not None:
+                val = float(est)
+                _COST_EST_CACHE[cron_id] = (val, now)
+                return val
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, KeyError, OSError) as e:
+        logger.debug("cost-estimate fetch failed for %s: %s (non-fatal)", cron_id, e)
+    return None
+
+
+# ── Tier-3 Phase 2.5 (2026-05-08): Langfuse prompt read-path ─────────────────
+# Try Langfuse Prompts API first via mc_api proxy. Fall back to jobs.json[].prompt
+# (the existing cache) on any failure. Adds prompt_version to metadata.tags so
+# downstream traces capture which version was used. Result schema returned:
+#   {"prompt": <str>, "version": <int>, "name": <str>}  on Langfuse hit
+#   None                                                on any failure
+_LF_PROMPT_CACHE = {}
+_LF_PROMPT_TTL_SEC = 60  # short TTL: prompt edits should land fast
+
+
+def _fetch_langfuse_prompt(cron_id: str, label: str = "production") -> Optional[dict]:
+    if not cron_id:
+        return None
+    import time as _time
+    now = _time.time()
+    cache_key = f"{cron_id}@{label}"
+    cached = _LF_PROMPT_CACHE.get(cache_key)
+    if cached and cached[1] > now - _LF_PROMPT_TTL_SEC:
+        return cached[0]
+    try:
+        from urllib.parse import quote as _quote
+        name = f"cron:{cron_id}"
+        url = f"http://127.0.0.1:7722/langfuse/prompts/{_quote(name, safe='')}?label={_quote(label)}"
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        # mc_api proxy returns the Langfuse v2 prompt shape directly
+        prompt_text = data.get("prompt")
+        version = data.get("version")
+        if not prompt_text:
+            return None
+        result = {"prompt": prompt_text, "version": version, "name": name}
+        _LF_PROMPT_CACHE[cache_key] = (result, now)
+        return result
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, KeyError, OSError) as e:
+        logger.debug("langfuse-prompt fetch failed for %s: %s (non-fatal)", cron_id, e)
+    return None
+
+
 def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str] | None:
     """Resolve the toolset list for a cron job.
 
@@ -50,8 +125,13 @@ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str] | None:
     2. Per-platform ``hermes tools`` config for the ``cron`` platform.
        Mirrors gateway behavior (``_get_platform_tools(cfg, platform_key)``)
        so users can gate cron toolsets globally without recreating every job.
-    3. ``None`` on any lookup failure — AIAgent loads the full default set
-       (legacy behavior before this change, preserved as the safety net).
+    3. Legacy ``toolsets`` field (pre-2026-05-05 migration) — fail-safe for
+       jobs that didn't get migrated.
+    4. ``[]`` on any lookup failure — AIAgent loads NO tools (fail-CLOSED).
+       Was ``None`` (fail-open: load 132 tools) before T-LEAK-FAIL-CLOSED
+       2026-05-08; that fail-open path leaked tool schemas across crons that
+       declared smaller toolsets, costing ~$3-8/day in schema overhead and
+       blast-radius risk if the agent picked an unexpected tool.
 
     _DEFAULT_OFF_TOOLSETS ({moa, homeassistant, rl}) are removed by
     ``_get_platform_tools`` for unconfigured platforms, so fresh installs
@@ -61,15 +141,26 @@ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str] | None:
     per_job = job.get("enabled_toolsets")
     if per_job:
         return per_job
+    # T-LEAK-FAIL-CLOSED 2026-05-08 (Tiffany ROOT 5 P0): legacy `toolsets` field
+    # fallback — closes the gap where the 2026-05-05 toolset-rename migration
+    # left some jobs with neither field. Without this, AIAgent loaded ALL 132
+    # tools (verified: 5/4 finnick-queue-qa session — 9 MCP servers leaked).
+    legacy = job.get("toolsets")
+    if legacy:
+        return legacy
     try:
         from hermes_cli.tools_config import _get_platform_tools  # lazy: avoid heavy import at cron module load
         return sorted(_get_platform_tools(cfg or {}, "cron"))
     except Exception as exc:
-        logger.warning(
-            "Cron toolset resolution failed, falling back to full default toolset: %s",
+        # T-LEAK-FAIL-CLOSED 2026-05-08: was `return None` (fail-OPEN -> load all
+        # tools). Now `return []` (fail-CLOSED -> no tools, clear failure mode).
+        # ERROR not WARN so a regression pages instead of self-healing silently.
+        logger.error(
+            "Cron toolset resolution failed for job %s, returning [] (fail-closed): %s",
+            job.get("id", "?"),
             exc,
         )
-        return None
+        return []
 
 # Valid delivery platforms — used to validate user-supplied platform names
 # in cron delivery targets, preventing env var enumeration via crafted names.
@@ -662,7 +753,18 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
             result is used for prompt injection. When omitted, the script
             (if any) runs inline as before.
     """
-    prompt = job.get("prompt", "")
+    # Tier-3 Phase 2.5 (2026-05-08): try Langfuse Prompts API first; fall back
+    # to jobs.json[].prompt on any failure (caches it as last-known-good).
+    _job_id = job.get("id") or ""
+    _lf_prompt = _fetch_langfuse_prompt(str(_job_id)) if _job_id else None
+    if _lf_prompt and _lf_prompt.get("prompt"):
+        prompt = _lf_prompt["prompt"]
+        _prompt_source = "langfuse"
+        _prompt_version = _lf_prompt.get("version")
+    else:
+        prompt = job.get("prompt", "")
+        _prompt_source = "jobs.json"
+        _prompt_version = None
     skills = job.get("skills")
 
     # Run data-collection script if configured, inject output as context.
@@ -966,8 +1068,15 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             runtime_kwargs = {
                 "requested": job.get("provider") or os.getenv("HERMES_INFERENCE_PROVIDER"),
             }
+            # Phase 3 (2026-04-30, claude-cowork): cron LLM base_url default override.
+            # When HERMES_CRON_LLM_BASE_URL is set, cron traffic flows through that endpoint
+            # (canonically E20 conductor at http://127.0.0.1:8020/v1) for cost attribution +
+            # observability. job.base_url overrides env; env overrides runtime default.
+            _cron_base_default = os.getenv("HERMES_CRON_LLM_BASE_URL")
             if job.get("base_url"):
                 runtime_kwargs["explicit_base_url"] = job.get("base_url")
+            elif _cron_base_default:
+                runtime_kwargs["explicit_base_url"] = _cron_base_default
             runtime = resolve_runtime_provider(**runtime_kwargs)
         except AuthError as auth_exc:
             # Primary provider auth failed — try fallback chain before giving up.
@@ -1013,6 +1122,61 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             except Exception as e:
                 logger.debug("Job '%s': failed to load credential pool for %s: %s", job_id, runtime_provider, e)
 
+        # Wave-B (2026-04-30, claude-cowork-cron-meta): cron_id metadata propagation.
+        # request_overrides flows through AIAgent._inject_request_metadata into LiteLLM
+        # SpendLogs at metadata.spend_logs_metadata.{cron_id, cron_name}. Verified
+        # empirically against /v1/chat/completions on 2026-04-30.
+        _cron_id_for_meta = job.get("id") or job.get("name") or job_id
+        _cron_name_for_meta = job.get("name") or job.get("id") or job_id
+        # TASK_TYPE_PROPAGATION_V1 (2026-05-02 Path C of T16 resolution) — forward
+        # job.task_type into LLM request metadata so the conductor (currently in
+        # bandit_shadow mode) can attribute traces by workload class. When
+        # CONDUCTOR_MODE flips to bandit, this enables active routing per the
+        # Thompson-sampling bandit (see /opt/openclaw/conductor/bandit.py).
+        _task_type_for_meta = job.get("task_type")
+        _wave_b_request_overrides = {
+            "metadata": {
+                "cron_id": str(_cron_id_for_meta) if _cron_id_for_meta is not None else "",
+                "cron_name": str(_cron_name_for_meta) if _cron_name_for_meta is not None else "",
+            }
+        }
+        if _task_type_for_meta:
+            _wave_b_request_overrides["metadata"]["task_type"] = str(_task_type_for_meta)
+
+        # B-B (#2968 — 2026-05-08): inject cost_estimated for downstream Langfuse
+        # tagging. Closes the 12th provenance schema field. Best-effort: fetch
+        # via mc_api with 1.5s timeout; on any failure, omit the field rather
+        # than block the cron fire.
+        _cost_est = _fetch_cost_estimate(str(_cron_id_for_meta)) if _cron_id_for_meta else None
+        if _cost_est is not None:
+            _wave_b_request_overrides["metadata"]["cost_estimated"] = round(float(_cost_est), 6)
+
+        # Cleanup pass (#14 — 2026-05-08): per-output Langfuse trace_id linkage.
+        # Generate UUID4 here, pass to LiteLLM as metadata.trace_id (the Langfuse
+        # callback honors this — verified). cron_run_hook later writes this
+        # uuid into cron_runs.langfuse_trace_id, which ai_qa_rater reads
+        # directly instead of doing the noisy "most recent trace by tag" lookup.
+        import uuid as _uuid
+        _lf_trace_id = str(_uuid.uuid4())
+        _wave_b_request_overrides["metadata"]["trace_id"] = _lf_trace_id
+
+        # Tier-3 Phase 2.5 (2026-05-08): prompt provenance.
+        # _prompt_source / _prompt_version were captured at the prompt-load
+        # site (around line 700) from _fetch_langfuse_prompt(). Inject as
+        # metadata fields so the Langfuse trace records which prompt source
+        # + version was active for this cron fire.
+        try:
+            _wave_b_request_overrides["metadata"]["prompt_source"] = str(_prompt_source)
+            if _prompt_version is not None:
+                _wave_b_request_overrides["metadata"]["prompt_version"] = int(_prompt_version)
+        except (NameError, ValueError, TypeError):
+            # Defense-in-depth: _prompt_source/version may not exist if the
+            # patched prompt-load path was somehow skipped.
+            pass
+        # PHASE-C-2026-05-09: stash-write block deleted. trace_id is now resolved
+        # by cron_run_sweep.py via direct Langfuse lookup post-INSERT (no /tmp files,
+        # no */2 cron, no systemd timer). See ADR
+        # /opt/openclaw/data/vault/decisions/stash-sweeper-retirement-2026-05-09.md.
         agent = AIAgent(
             model=model,
             api_key=runtime.get("api_key"),
@@ -1026,6 +1190,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             prefill_messages=prefill_messages,
             fallback_model=fallback_model,
             credential_pool=credential_pool,
+            request_overrides=_wave_b_request_overrides,
             providers_allowed=pr.get("only"),
             providers_ignored=pr.get("ignore"),
             providers_order=pr.get("order"),
