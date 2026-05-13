@@ -63,7 +63,7 @@ def _fetch_cost_estimate(cron_id: str) -> Optional[float]:
         return cached[0]
     try:
         url = "http://127.0.0.1:7722/crons/llm/cost-estimate?cron_id=" + urllib.request.quote(str(cron_id))
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        with urllib.request.urlopen(url, timeout=4.0) as resp:  # bumped 1.5→4.0 per Langfuse docs guidance (3-5s for low-latency) 2026-05-13
             data = json.loads(resp.read().decode("utf-8"))
         if data.get("ok"):
             est = data.get("result", {}).get("estimate")
@@ -114,6 +114,60 @@ def _fetch_langfuse_prompt(cron_id: str, label: str = "production") -> Optional[
     except (urllib.error.URLError, urllib.error.HTTPError, ValueError, KeyError, OSError) as e:
         logger.debug("langfuse-prompt fetch failed for %s: %s (non-fatal)", cron_id, e)
     return None
+
+
+# T-LF-VARIABLE-COMPILE-V1 (2026-05-13)
+# Mustache-style {{var}} substitution for Langfuse prompts. Matches Langfuse's
+# canonical compile() pattern. Per-cron compile_vars come from jobs.json
+# (optional dict field). Universal vars (today_date, today_iso, cron_id,
+# cron_name, soft_cap, hard_cap) are auto-injected.
+#
+# Behavior: idempotent + no-op if prompt has no {{var}} patterns. Missing
+# vars left as literal {{var_name}} (NOT replaced with empty string) — surfaces
+# the gap rather than silently swallowing.
+_VAR_PATTERN = __import__('re').compile(r'\{\{\s*(\w+)\s*\}\}')
+
+def _build_universal_vars(job: dict) -> dict:
+    """Universal vars available to every cron prompt."""
+    import datetime as _dt
+    now = _dt.datetime.now(_dt.timezone.utc)
+    return {
+        'today_date': now.strftime('%Y-%m-%d'),
+        'today_iso': now.isoformat(),
+        'today_human': now.strftime('%A, %B %d %Y'),
+        'cron_id': str(job.get('id', '') or ''),
+        'cron_name': str(job.get('name', '') or ''),
+        'soft_cap': '120',  # USD/mo, BUDGET_SOFT_CAP
+        'hard_cap': '250',  # USD/mo, BUDGET_HARD_CAP
+    }
+
+
+def _compile_prompt_vars(prompt: str, job: dict, extra_vars: dict | None = None) -> tuple[str, list[str]]:
+    """Substitute {{var}} placeholders in prompt with values from:
+      1. extra_vars (caller-provided, e.g. runtime context)
+      2. job['compile_vars'] (jobs.json cron entry's compile_vars dict)
+      3. _build_universal_vars (today_date, cron_id, etc.)
+    Returns (compiled_prompt, missing_vars_list).
+    missing_vars_list is the names of {{vars}} that had no value source —
+    left as literal {{name}} in the output for visibility.
+    """
+    if not prompt or '{{' not in prompt:
+        return prompt, []
+    universal = _build_universal_vars(job)
+    job_vars = job.get('compile_vars') if isinstance(job.get('compile_vars'), dict) else {}
+    # Priority order: extra_vars > job_vars > universal
+    values = {**universal, **{k: str(v) for k, v in (job_vars or {}).items()}, **(extra_vars or {})}
+    missing = []
+    def _repl(m):
+        name = m.group(1)
+        if name in values:
+            return str(values[name])
+        missing.append(name)
+        return m.group(0)  # leave {{name}} literal
+    out = _VAR_PATTERN.sub(_repl, prompt)
+    if missing:
+        logger.warning("langfuse-prompt.compile cron=%s missing_vars=%s", job.get('id'), missing)
+    return out, missing
 
 
 def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str] | None:
@@ -765,6 +819,18 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         prompt = job.get("prompt", "")
         _prompt_source = "jobs.json"
         _prompt_version = None
+    # T-LF-VARIABLE-COMPILE-V1 (2026-05-13): substitute {{var}} placeholders
+    # No-op if prompt has no {{var}} patterns. Missing vars left as literal
+    # {{name}} + warning logged. Universal vars (today_date, cron_id, etc.)
+    # auto-injected; per-cron vars come from jobs.json[].compile_vars.
+    try:
+        prompt, _missing_vars = _compile_prompt_vars(prompt, job)
+        if _missing_vars:
+            _prompt_source = f"{_prompt_source}+compile_missing"  # surface in tag
+    except Exception as _comp_err:
+        # Fail-open: compile failure must not block cron fire. Original prompt
+        # passes through unsubstituted.
+        logger.warning("langfuse-prompt.compile_failed cron=%s err=%s", _job_id, _comp_err)
     skills = job.get("skills")
 
     # Run data-collection script if configured, inject output as context.
@@ -892,6 +958,11 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         parts.insert(0, notice)
 
     if prompt:
+        # Path 4 (2026-05-13) — STATIC_PREFIX_END_SENTINEL marks the cache_control
+        # boundary for crons in CACHE_ELIGIBLE_CRONS. Non-cache crons strip it
+        # before LLM call in _maybe_strip_sentinel(). Sentinel is unique enough
+        # that user content collision is cryptographically negligible.
+        parts.append(STATIC_PREFIX_END_SENTINEL)
         parts.extend(["", f"The user has provided the following instruction alongside the skill invocation: {prompt}"])
     return "\n".join(parts)
 
@@ -939,7 +1010,10 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             )
             return True, silent_doc, SILENT_MARKER, None
 
-    prompt = _build_job_prompt(job, prerun_script=prerun_script)
+    # Path 4 (2026-05-13): strip sentinel for non-cache crons.
+    # When CACHE_ELIGIBLE_CRONS is empty, this is the only consumer.
+    # Future: switch to build_prompt_for_cron() dispatcher for cache_aware support.
+    prompt = _maybe_strip_sentinel(_build_job_prompt(job, prerun_script=prerun_script))
     origin = _resolve_origin(job)
     _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
 
@@ -1218,18 +1292,56 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         #
         # Uses the agent's built-in activity tracker (updated by
         # _touch_activity() on every tool call, API call, and stream delta).
+        # PER-CRON-TIMEOUT-V1 (2026-05-13): honor job["timeout"] override before env var.
+        # Reject ≤0 (would silently disable watchdog), cap at 1800s safety ceiling.
+        # Source-of-truth precedence: per-cron > HERMES_CRON_TIMEOUT env > 600s default.
+        # See Hermes/adr/ADR-XXX-percron-cron-timeout-2026-05-13.md (pending).
+        _per_cron_timeout_raw = job.get("timeout") if isinstance(job, dict) else None
+        _per_cron_timeout = None
+        if _per_cron_timeout_raw is not None:
+            try:
+                _v = float(_per_cron_timeout_raw)
+                if _v <= 0:
+                    logger.warning(
+                        "Rejecting per-cron timeout=%r (must be > 0) for job %s; falling through to env/default",
+                        _per_cron_timeout_raw, job.get("id"),
+                    )
+                elif _v > 1800:
+                    logger.warning(
+                        "Capping per-cron timeout=%r to 1800s safety ceiling for job %s",
+                        _per_cron_timeout_raw, job.get("id"),
+                    )
+                    _per_cron_timeout = 1800.0
+                else:
+                    _per_cron_timeout = _v
+            except (ValueError, TypeError):
+                logger.warning(
+                    "Invalid per-cron timeout=%r for job %s; falling through to env/default",
+                    _per_cron_timeout_raw, job.get("id"),
+                )
+
         _raw_cron_timeout = os.getenv("HERMES_CRON_TIMEOUT", "").strip()
-        if _raw_cron_timeout:
+        _timeout_source = "default"
+        if _per_cron_timeout is not None:
+            _cron_timeout = _per_cron_timeout
+            _timeout_source = "per-cron"
+        elif _raw_cron_timeout:
             try:
                 _cron_timeout = float(_raw_cron_timeout)
+                _timeout_source = "env"
             except (ValueError, TypeError):
                 logger.warning(
                     "Invalid HERMES_CRON_TIMEOUT=%r; using default 600s",
                     _raw_cron_timeout,
                 )
                 _cron_timeout = 600.0
+                _timeout_source = "default-after-invalid-env"
         else:
             _cron_timeout = 600.0
+        logger.info(
+            "Cron %s inactivity_timeout=%.1fs (source=%s)",
+            job.get("id"), _cron_timeout, _timeout_source,
+        )
         _cron_inactivity_limit = _cron_timeout if _cron_timeout > 0 else None
         _POLL_INTERVAL = 5.0
         _cron_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -1554,3 +1666,135 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
 
 if __name__ == "__main__":
     tick(verbose=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Path 4 (Arc D1 cache_control wrap, 2026-05-13) — STAGED DORMANT
+# ─────────────────────────────────────────────────────────────────────────
+# This wraps _build_effective_prompt to support Anthropic prompt caching
+# WITHOUT refactoring the existing prompt assembly (which would touch all 47
+# crons). The sentinel inserted near the end of _build_effective_prompt
+# marks the static/dynamic boundary. For crons in CACHE_ELIGIBLE_CRONS,
+# _build_cache_aware_prompt splits on the sentinel and returns structured
+# content blocks with cache_control: ephemeral on the static block.
+#
+# ACTIVATION: populate CACHE_ELIGIBLE_CRONS with target cron_ids. Empty dict
+# (default) means no cron uses cache_control. Behavior identical to pre-Path-4.
+#
+# DEACTIVATION (rollback): set CACHE_ELIGIBLE_CRONS = {} and (optionally) revert
+# the sentinel insert.
+
+STATIC_PREFIX_END_SENTINEL = "<!-- HERMES_STATIC_PREFIX_END_4f8a2b -->"
+
+# DORMANT by default. After Arc A green-soaked + Skeptic gate cleared, enable:
+#   "748ed111bda9": {"min_static_tokens": 1024, "ttl": "5m"},  # Mtg Intel Post-Meeting
+CACHE_ELIGIBLE_CRONS: dict = {}
+
+
+def _maybe_strip_sentinel(prompt: str) -> str:
+    """Strip STATIC_PREFIX_END_SENTINEL from a prompt for non-cache crons.
+
+    Per panel Backend mod: sentinel must NEVER reach LLM for non-cache crons.
+    Uses rsplit to be defensive against multi-occurrence (in case user
+    content somehow contains the sentinel).
+    """
+    if STATIC_PREFIX_END_SENTINEL in prompt:
+        return prompt.replace(STATIC_PREFIX_END_SENTINEL, "")
+    return prompt
+
+
+def _split_static_dynamic(prompt: str) -> tuple:
+    """Split a sentinel-decorated prompt into (static, dynamic) string tuple.
+
+    Returns (static_str, dynamic_str) on success.
+    Returns (None, prompt) if sentinel missing (defensive fallback).
+
+    Per panel Backend mod: uses rsplit(sentinel, 1) to handle the
+    cryptographically-improbable case of multi-occurrence — last occurrence
+    wins as the boundary.
+    """
+    if STATIC_PREFIX_END_SENTINEL not in prompt:
+        return (None, prompt)
+    parts = prompt.rsplit(STATIC_PREFIX_END_SENTINEL, 1)
+    if len(parts) != 2:
+        return (None, prompt)
+    static_str, dynamic_str = parts
+    return (static_str.rstrip(), dynamic_str.lstrip())
+
+
+def _build_cache_aware_prompt(job: dict, prerun_script=None) -> dict:
+    """Path 4 wrap function — returns structured content blocks with
+    cache_control on the static portion.
+
+    Args:
+        job: cron job dict (same as _build_effective_prompt)
+        prerun_script: optional (success, stdout) tuple
+
+    Returns dict:
+        {
+          "system":           list of content blocks with cache_control ephemeral
+                              (or None if static portion <min_static_tokens or
+                               sentinel missing — defensive fallback)
+          "user":             list of content blocks (dynamic portion)
+          "cache_control_applied": bool — for llm_trace.cache_control_applied
+        }
+
+    Caller (run_job) integrates this into the LLM call's messages array,
+    splitting system + user appropriately for Anthropic's API.
+    """
+    cron_id = job.get("id") or job.get("cron_id")
+    cfg = CACHE_ELIGIBLE_CRONS.get(cron_id) or {}
+    min_static_tokens = cfg.get("min_static_tokens", 1024)
+
+    # Build the prompt via existing function (sentinel-decorated)
+    full_prompt = _build_job_prompt(job, prerun_script)
+
+    # Split on sentinel
+    static_str, dynamic_str = _split_static_dynamic(full_prompt)
+    if static_str is None:
+        # Sentinel missing → defensive: treat full prompt as user, no cache
+        return {
+            "system": None,
+            "user": [{"type": "text", "text": dynamic_str}],
+            "cache_control_applied": False,
+            "reason": "sentinel_missing",
+        }
+
+    # Token-count guard (rough heuristic, 1 token ≈ 4 chars for english)
+    static_token_estimate = len(static_str) // 4
+    if static_token_estimate < min_static_tokens:
+        return {
+            "system": None,
+            "user": [{"type": "text", "text": static_str + "\n" + dynamic_str}],
+            "cache_control_applied": False,
+            "reason": f"static_too_small_{static_token_estimate}<{min_static_tokens}",
+        }
+
+    return {
+        "system": [{
+            "type": "text",
+            "text": static_str,
+            "cache_control": {"type": "ephemeral"},
+        }],
+        "user": [{"type": "text", "text": dynamic_str}],
+        "cache_control_applied": True,
+        "static_token_estimate": static_token_estimate,
+    }
+
+
+def build_prompt_for_cron(job: dict, prerun_script=None):
+    """Dispatcher — returns either a structured dict (cache eligible)
+    or a flat string with sentinel stripped (non-eligible).
+
+    Use this from run_job() instead of _build_effective_prompt() directly.
+    """
+    cron_id = job.get("id") or job.get("cron_id")
+    if cron_id in CACHE_ELIGIBLE_CRONS and CACHE_ELIGIBLE_CRONS[cron_id]:
+        return _build_cache_aware_prompt(job, prerun_script)
+    # Non-cache crons: strip sentinel before returning flat string
+    full_prompt = _build_job_prompt(job, prerun_script)
+    return _maybe_strip_sentinel(full_prompt)
+
+# ─────────────────────────────────────────────────────────────────────────
+# End Path 4 additions
+# ─────────────────────────────────────────────────────────────────────────
