@@ -108,7 +108,11 @@ def _fetch_langfuse_prompt(cron_id: str, label: str = "production") -> Optional[
         version = data.get("version")
         if not prompt_text:
             return None
-        result = {"prompt": prompt_text, "version": version, "name": name}
+        # T-LF-PROMPT-LINK-V1 (2026-05-13): preserve full Langfuse prompt object
+        # so we can pass it via metadata.prompt to LiteLLM, which lets the Langfuse
+        # callback auto-link the trace to the prompt version. Verified working
+        # on LiteLLM v1.82.3 — ClickHouse observations table populates prompt_id.
+        result = {"prompt": prompt_text, "version": version, "name": name, "_full": data}
         _LF_PROMPT_CACHE[cache_key] = (result, now)
         return result
     except (urllib.error.URLError, urllib.error.HTTPError, ValueError, KeyError, OSError) as e:
@@ -1243,6 +1247,12 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             _wave_b_request_overrides["metadata"]["prompt_source"] = str(_prompt_source)
             if _prompt_version is not None:
                 _wave_b_request_overrides["metadata"]["prompt_version"] = int(_prompt_version)
+            # T-LF-PROMPT-LINK-V1 (2026-05-13): pass full Langfuse prompt object
+            # as metadata.prompt → LiteLLM Langfuse callback auto-links trace.
+            if _lf_prompt is not None:
+                _lf_full = _lf_prompt.get("_full")
+                if isinstance(_lf_full, dict):
+                    _wave_b_request_overrides["metadata"]["prompt"] = _lf_full
         except (NameError, ValueError, TypeError):
             # Defense-in-depth: _prompt_source/version may not exist if the
             # patched prompt-load path was somehow skipped.
