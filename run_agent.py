@@ -8204,7 +8204,11 @@ class AIAgent:
         # reads body.metadata.cron_id directly, matching SDK convention) sees
         # them. spend_logs_metadata stays for LiteLLM SpendLogs back-compat.
         # Mirror only the conductor-relevant keys; not full meta dump.
-        _conductor_keys = ("cron_id", "cron_name", "task_type", "task_id", "task_parent_id")
+        # T-LF-PROMPT-LINK-V2 (2026-05-13): mirror "prompt" to top-level too,
+        # so LiteLLM Langfuse callback finds the full prompt object at metadata.prompt
+        # (where it auto-links the trace to the prompt version). Without this mirror,
+        # prompt buried in spend_logs_metadata and prompt_id stays NULL in ClickHouse.
+        _conductor_keys = ("cron_id", "cron_name", "task_type", "task_id", "task_parent_id", "prompt")
         _top_meta = kwargs.get("metadata") if isinstance(kwargs.get("metadata"), dict) else {}
         for k in _conductor_keys:
             if k in meta and meta[k]:
