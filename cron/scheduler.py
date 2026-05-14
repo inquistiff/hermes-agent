@@ -82,6 +82,13 @@ def _fetch_cost_estimate(cron_id: str) -> Optional[float]:
 # downstream traces capture which version was used. Result schema returned:
 #   {"prompt": <str>, "version": <int>, "name": <str>}  on Langfuse hit
 #   None                                                on any failure
+# T-LF-PROMPT-SOURCE-METADATA-GAP scope fix (2026-05-14):
+# _build_job_prompt sets provenance here; run_job reads + resets.
+# ContextVar is naturally per-job-execution scoped via _ctx.run() at line ~1649
+# (avoids ThreadPoolExecutor race vs a module-level dict).
+import contextvars as _cv_mod
+_PROMPT_PROVENANCE_CTX: _cv_mod.ContextVar = _cv_mod.ContextVar("prompt_provenance", default=None)
+
 _LF_PROMPT_CACHE = {}
 _LF_PROMPT_TTL_SEC = 60  # short TTL: prompt edits should land fast
 
@@ -823,6 +830,19 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         prompt = job.get("prompt", "")
         _prompt_source = "jobs.json"
         _prompt_version = None
+    # T-LF-PROMPT-SOURCE-METADATA-GAP scope fix (2026-05-14): stash provenance
+    # in ContextVar so run_job's _wave_b_request_overrides block (line ~1247)
+    # can read it — pre-fix the locals died with this function's stack frame,
+    # NameError was swallowed, prompt_source tag never landed.
+    try:
+        _PROMPT_PROVENANCE_CTX.set({
+            "prompt_source": _prompt_source,
+            "prompt_version": _prompt_version,
+            "lf_prompt": _lf_prompt,
+        })
+    except Exception as _prov_err:
+        # Fail-open: provenance write must never block cron fire
+        logger.warning("prompt_provenance_ctx.set_failed cron=%s err=%s", _job_id, _prov_err)
     # T-LF-VARIABLE-COMPILE-V1 (2026-05-13): substitute {{var}} placeholders
     # No-op if prompt has no {{var}} patterns. Missing vars left as literal
     # {{name}} + warning logged. Universal vars (today_date, cron_id, etc.)
@@ -1238,25 +1258,36 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         _lf_trace_id = str(_uuid.uuid4())
         _wave_b_request_overrides["metadata"]["trace_id"] = _lf_trace_id
 
-        # Tier-3 Phase 2.5 (2026-05-08): prompt provenance.
-        # _prompt_source / _prompt_version were captured at the prompt-load
-        # site (around line 700) from _fetch_langfuse_prompt(). Inject as
-        # metadata fields so the Langfuse trace records which prompt source
-        # + version was active for this cron fire.
+        # Tier-3 Phase 2.5 (2026-05-08) + T-LF-PROMPT-SOURCE-METADATA-GAP scope
+        # fix (2026-05-14): prompt provenance read from ContextVar stashed by
+        # _build_job_prompt. Pre-fix, _prompt_source / _prompt_version / _lf_prompt
+        # were locals to _build_job_prompt; reading them here triggered NameError
+        # caught by the broad except → tags never emitted. ContextVar is per-job
+        # scoped via _ctx.run() pattern, safe under ThreadPoolExecutor.
         try:
-            _wave_b_request_overrides["metadata"]["prompt_source"] = str(_prompt_source)
-            if _prompt_version is not None:
-                _wave_b_request_overrides["metadata"]["prompt_version"] = int(_prompt_version)
+            _prov = _PROMPT_PROVENANCE_CTX.get() or {}
+            _ps_val = _prov.get("prompt_source")
+            _pv_val = _prov.get("prompt_version")
+            _lfp_val = _prov.get("lf_prompt")
+            if _ps_val is not None:
+                _wave_b_request_overrides["metadata"]["prompt_source"] = str(_ps_val)
+            if _pv_val is not None:
+                _wave_b_request_overrides["metadata"]["prompt_version"] = int(_pv_val)
             # T-LF-PROMPT-LINK-V1 (2026-05-13): pass full Langfuse prompt object
             # as metadata.prompt → LiteLLM Langfuse callback auto-links trace.
-            if _lf_prompt is not None:
-                _lf_full = _lf_prompt.get("_full")
+            # NOTE: Langfuse Issue #5751 documents this autolink as broken
+            # upstream in LiteLLM v1.x; field is set defensively in case it's
+            # fixed in a future bump. No-op if upstream remains broken.
+            if _lfp_val is not None:
+                _lf_full = _lfp_val.get("_full") if isinstance(_lfp_val, dict) else None
                 if isinstance(_lf_full, dict):
                     _wave_b_request_overrides["metadata"]["prompt"] = _lf_full
-        except (NameError, ValueError, TypeError):
-            # Defense-in-depth: _prompt_source/version may not exist if the
-            # patched prompt-load path was somehow skipped.
-            pass
+            # Pop-not-peek: clear ContextVar so a stale entry from a crashed
+            # prior run can't attach to the wrong trace.
+            _PROMPT_PROVENANCE_CTX.set(None)
+        except (ValueError, TypeError) as _prov_read_err:
+            logger.warning("prompt_provenance_ctx.read_failed cron=%s err=%s",
+                           _cron_id_for_meta, _prov_read_err)
         # PHASE-C-2026-05-09: stash-write block deleted. trace_id is now resolved
         # by cron_run_sweep.py via direct Langfuse lookup post-INSERT (no /tmp files,
         # no */2 cron, no systemd timer). See ADR
