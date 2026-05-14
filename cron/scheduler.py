@@ -106,7 +106,7 @@ def _fetch_langfuse_prompt(cron_id: str, label: str = "production") -> Optional[
         from urllib.parse import quote as _quote
         name = f"cron:{cron_id}"
         url = f"http://127.0.0.1:7722/langfuse/prompts/{_quote(name, safe='')}?label={_quote(label)}"
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        with urllib.request.urlopen(url, timeout=4.0) as resp:  # T-LF-FETCH-TIMEOUT-FIX 2026-05-14: corrected — 39807bf21 mis-bumped _fetch_cost_estimate instead of _fetch_langfuse_prompt
             data = json.loads(resp.read().decode("utf-8"))
         if not isinstance(data, dict):
             return None
